@@ -160,6 +160,33 @@ final class RefreshEngineTests: XCTestCase {
         let reloaded = SnapshotCache(directory: directory).load()
         XCTAssertEqual(reloaded["hang"]?.metrics.count, 1)
     }
+
+    /// Field logs showed menu opens firing two more requests within 90s of
+    /// a 429, each answered 429 again. Inside the cool-down no path may
+    /// reach the provider; once it lapses, the next refresh must.
+    func testRateLimitCoolDownBlocksEveryPathUntilItLapses() async throws {
+        let provider = RateLimitedProvider(retryAfter: 1)
+        let collector = Collector()
+        let engine = makeEngine(providers: [provider], fetchDeadline: 1, collector: collector)
+
+        await engine.refreshAll(force: true)
+        let limited = try await collector.next()
+        XCTAssertEqual(limited.status, .rateLimited)
+
+        await engine.menuOpened()
+        await engine.refreshAll(force: true)
+        // A started fetch runs in its own task; give one the chance to
+        // reach the provider before counting, or a broken gate goes unseen.
+        try await Task.sleep(for: .seconds(0.3))
+        let attemptsInsideWindow = await provider.attempts
+        XCTAssertEqual(attemptsInsideWindow, 1, "no fetch may start inside the cool-down")
+
+        try await Task.sleep(for: .seconds(0.9))
+        await engine.refreshAll(force: true)
+        _ = try await collector.next()
+        let attemptsAfterWindow = await provider.attempts
+        XCTAssertEqual(attemptsAfterWindow, 2, "the cool-down must lift once Retry-After has passed")
+    }
 }
 
 private struct CollectorTimeout: LocalizedError {
@@ -230,6 +257,23 @@ private actor AsyncGate {
         let pending = waiters
         waiters.removeAll()
         pending.forEach { $0.resume() }
+    }
+}
+
+private actor RateLimitedProvider: UsageProvider {
+    nonisolated let id = "limited"
+    nonisolated let descriptor = ProviderDescriptor(displayName: "limited", systemImage: "gauge", menuBarGlyph: "L")
+    nonisolated let refreshInterval: TimeInterval = 300
+    private let retryAfter: TimeInterval
+    private(set) var attempts = 0
+
+    init(retryAfter: TimeInterval) {
+        self.retryAfter = retryAfter
+    }
+
+    func fetchSnapshot() async throws -> ProviderSnapshot {
+        attempts += 1
+        throw ProviderError.rateLimited(retryAfter: retryAfter)
     }
 }
 

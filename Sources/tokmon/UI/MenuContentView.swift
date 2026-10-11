@@ -92,6 +92,10 @@ struct ProviderSection: View {
             Label(hint, systemImage: "person.crop.circle.badge.exclamationmark")
                 .font(.caption)
                 .foregroundStyle(.orange)
+        case .rateLimited:
+            Label("Rate limited; retrying automatically", systemImage: "hourglass")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         case .error(let message):
             Label(message, systemImage: "exclamationmark.triangle")
                 .font(.caption)

@@ -68,6 +68,14 @@ struct ClaudeSubscriptionProvider: UsageProvider {
                 )
             case 401, 403:
                 continue
+            case 429:
+                // Anthropic throttles this endpoint per source IP, a budget
+                // shared with omp and Claude Code statusline tools polling
+                // it from the same machine. Another candidate would hit the
+                // same limit, so stop here and let the engine cool down.
+                throw ProviderError.rateLimited(
+                    retryAfter: RetryAfter.seconds(from: http.value(forHTTPHeaderField: "Retry-After"))
+                )
             default:
                 throw URLError(.badServerResponse, userInfo: [
                     NSLocalizedDescriptionKey: "Usage endpoint returned HTTP \(http.statusCode)"

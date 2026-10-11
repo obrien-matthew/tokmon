@@ -97,4 +97,18 @@ final class ClaudeSubscriptionProviderTests: XCTestCase {
         )
         XCTAssertEqual(resolution.tokens, ["sk-same"])
     }
+
+    // MARK: - Retry-After
+
+    func testRetryAfterAcceptsBothRFCForms() {
+        XCTAssertEqual(RetryAfter.seconds(from: "120", now: now), 120)
+        // 1_786_710_000 is Fri, 14 Aug 2026 12:20:00 GMT.
+        XCTAssertEqual(RetryAfter.seconds(from: "Fri, 14 Aug 2026 12:25:00 GMT", now: now), 300)
+    }
+
+    func testRetryAfterPastDateMeansNoWaitAndGarbageMeansAbsent() {
+        XCTAssertEqual(RetryAfter.seconds(from: "Fri, 14 Aug 2026 12:00:00 GMT", now: now), 0)
+        XCTAssertNil(RetryAfter.seconds(from: "soon", now: now))
+        XCTAssertNil(RetryAfter.seconds(from: nil, now: now))
+    }
 }

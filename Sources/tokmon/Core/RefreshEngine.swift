@@ -83,6 +83,12 @@ actor RefreshEngine {
     private let publicationGate = PublicationGate()
     private var lastAttempt: [String: Date] = [:]
     private var consecutiveFailures: [String: Int] = [:]
+    /// Earliest time a provider may be fetched again after a 429. Every
+    /// path honors it — loop, menu open, manual refresh, wake, network
+    /// restore — because a request inside the window only deepens the
+    /// throttle. Unlike backoff, wake does not clear it: it is the
+    /// server's limit, not our guess about connectivity.
+    private var coolDownUntil: [String: Date] = [:]
     private var loops: [Task<Void, Never>] = []
     private var wakeObserver: NSObjectProtocol?
     private var pathMonitor: NWPathMonitor?
@@ -170,9 +176,12 @@ actor RefreshEngine {
         while !Task.isCancelled {
             await awaitRefresh(provider)
             let failures = consecutiveFailures[provider.id] ?? 0
-            let delay = failures == 0
+            var delay = failures == 0
                 ? provider.refreshInterval
                 : min(provider.refreshInterval * pow(2, Double(failures)), Self.maxBackoff)
+            if let until = coolDownUntil[provider.id] {
+                delay = max(delay, until.timeIntervalSinceNow)
+            }
             try? await Task.sleep(for: .seconds(delay))
         }
     }
@@ -192,6 +201,13 @@ actor RefreshEngine {
     private func startRefresh(_ provider: any UsageProvider, force: Bool) {
         guard !stopped else { return }
         let id = provider.id
+        if let until = coolDownUntil[id], until > Date() {
+            Diag.refresh.log("""
+            skip id=\(id, privacy: .public) reason=ratelimited \
+            remaining=\(String(format: "%.0f", until.timeIntervalSinceNow), privacy: .public)s
+            """)
+            return
+        }
         var replacingOverdue = false
         if inFlight[id] != nil {
             let age = lastAttempt[id].map { Date().timeIntervalSince($0) } ?? 0
@@ -295,6 +311,20 @@ actor RefreshEngine {
             fetch id=\(id, privacy: .public) authRequired hint=\(hint, privacy: .public) \
             failures=\(self.consecutiveFailures[id] ?? 0, privacy: .public) \
             took=\(String(format: "%.2f", Date().timeIntervalSince(started)), privacy: .public)s
+            """)
+        } catch ProviderError.rateLimited(let retryAfter) {
+            guard isCurrent(id, generation) else { return }
+            consecutiveFailures[id, default: 0] += 1
+            // No Retry-After: wait one polling interval before any path
+            // may try again.
+            let wait = retryAfter ?? provider.refreshInterval
+            coolDownUntil[id] = Date().addingTimeInterval(wait)
+            await publishDegraded(id, status: .rateLimited, generation: generation)
+            Diag.refresh.error("""
+            fetch id=\(id, privacy: .public) rateLimited \
+            retryAfter=\(retryAfter.map { String(format: "%.0f", $0) } ?? "none", privacy: .public) \
+            coolDown=\(String(format: "%.0f", wait), privacy: .public)s \
+            failures=\(self.consecutiveFailures[id] ?? 0, privacy: .public)
             """)
         } catch {
             guard isCurrent(id, generation) else { return }

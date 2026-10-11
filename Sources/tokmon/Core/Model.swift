@@ -50,6 +50,9 @@ struct UsageMetric: Codable, Sendable, Equatable, Identifiable {
 enum ProviderStatus: Codable, Sendable, Equatable {
     case ok
     case authRequired(hint: String)
+    /// The upstream answered 429; cached metrics are shown until the
+    /// cool-down ends and the polling loop retries on its own.
+    case rateLimited
     case error(message: String)
 
     var isOK: Bool {
@@ -75,6 +78,8 @@ struct ProviderDescriptor: Sendable, Equatable {
 
 enum ProviderError: Error {
     case authRequired(hint: String)
+    /// HTTP 429. `retryAfter` is the server's Retry-After, when it sent one.
+    case rateLimited(retryAfter: TimeInterval?)
 }
 
 protocol UsageProvider: Sendable {

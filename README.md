@@ -23,7 +23,12 @@ the menu shows full per-provider gauges with reset countdowns.
   from the Keychain, falling back to oh-my-pi's credential store
   (`~/.omp/agent/agent.db`) when the Keychain token has expired unused
   (both read-only; tokmon never refreshes or writes tokens), and polls
-  the same usage endpoint `/usage` reads, every 5 minutes.
+  the same usage endpoint `/usage` reads, every 5 minutes. Anthropic
+  rate-limits that endpoint per source IP, a budget shared with omp and
+  Claude Code statusline tools on the same machine; on HTTP 429 tokmon
+  keeps the cached gauges, shows "Rate limited", and makes no request
+  until `Retry-After` (or one polling interval) has passed, including
+  menu opens and the refresh button.
 - **Codex** — session/weekly rate limits and remaining credit balance,
   live from the same ChatGPT usage endpoint Codex's `/status` uses
   (read-only reuse of the CLI's OAuth token, with the same oh-my-pi
@@ -107,8 +112,9 @@ Sources/tokmon/
 ├── Core/
 │   ├── Model.swift        UsageMetric / ProviderSnapshot / UsageProvider
 │   ├── RefreshEngine.swift  actor: per-provider polling loops, exponential
-│   │                        backoff, in-flight dedup, wake + network-restore
-│   │                        refresh, refresh-on-menu-open (debounced)
+│   │                        backoff, 429 cool-down, in-flight dedup, wake +
+│   │                        network-restore refresh, refresh-on-menu-open
+│   │                        (debounced)
 │   ├── SnapshotCache.swift  last-known-good persisted; failures republish
 │   │                        cached metrics under a degraded status so the
 │   │                        widget never goes blank
