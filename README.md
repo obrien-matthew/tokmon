@@ -22,13 +22,21 @@ the menu shows full per-provider gauges with reset countdowns.
   limits, plus extra-usage credits. Reads Claude Code's OAuth credentials
   from the Keychain, falling back to oh-my-pi's credential store
   (`~/.omp/agent/agent.db`) when the Keychain token has expired unused
-  (both read-only; tokmon never refreshes or writes tokens), and polls
-  the same usage endpoint `/usage` reads, every 5 minutes. Anthropic
-  rate-limits that endpoint per source IP, a budget shared with omp and
-  Claude Code statusline tools on the same machine; on HTTP 429 tokmon
-  keeps the cached gauges, shows "Rate limited", and makes no request
-  until `Retry-After` (or one polling interval) has passed, including
-  menu opens and the refresh button.
+  (both read-only; tokmon never refreshes or writes tokens). Before calling
+  Anthropic, tokmon reuses a fresh normalized omp usage report only when its
+  cached OAuth identity belongs to the exact candidate token; otherwise it
+  polls the same usage endpoint `/usage` reads, every 5 minutes. Cache
+  reports must be at most five minutes old and come from the canonical usage
+  endpoint; stale or header-derived reports fall through to the live request.
+  omp's normalized report can omit Extra credits even when Anthropic's raw
+  response includes them. When reusing such a report, tokmon shows the
+  available rate-limit gauges but cannot show Extra credits until a live
+  fetch or an omp report with the normalized USD row supplies them.
+  Anthropic rate-limits that endpoint per source IP, a budget shared with omp
+  and Claude Code statusline tools on the same machine; on HTTP 429 tokmon
+  keeps the cached gauges, shows "Rate limited", and makes no request until
+  `Retry-After` (or one polling interval) has passed, including menu opens
+  and the refresh button.
 - **Codex** — session/weekly rate limits and remaining credit balance,
   live from the same ChatGPT usage endpoint Codex's `/status` uses
   (read-only reuse of the CLI's OAuth token, with the same oh-my-pi
@@ -120,6 +128,7 @@ Sources/tokmon/
 │   │                        widget never goes blank
 │   ├── SettingsStore.swift  explicit JSON (no UserDefaults — bundle-ID-less)
 │   ├── OmpCredentialStore.swift  read-only oh-my-pi token fallback (SQLite)
+│   ├── OmpUsageCache.swift      read-only fresh normalized omp usage cache
 │   ├── ProviderRegistry.swift
 │   └── AppState.swift     MainActor store + menu bar headline selection
 ├── UI/                    MetricGaugeRow is the single universal component

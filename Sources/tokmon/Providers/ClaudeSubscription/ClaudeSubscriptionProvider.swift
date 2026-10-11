@@ -49,6 +49,13 @@ struct ClaudeSubscriptionProvider: UsageProvider {
         // tokens can still be revoked). At most two requests per poll, and
         // only on that path — the cadence stays polite.
         for token in resolution.tokens {
+            // omp keys the normalized report by its OAuth identity, not a
+            // token hash. The reader independently verifies that this exact
+            // candidate belongs to that identity before serving it.
+            if let cached = OmpUsageCache.snapshot(accessToken: token) {
+                return cached
+            }
+
             var request = URLRequest(url: Self.usageURL)
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
