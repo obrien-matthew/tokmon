@@ -312,14 +312,19 @@ actor RefreshEngine {
             failures=\(self.consecutiveFailures[id] ?? 0, privacy: .public) \
             took=\(String(format: "%.2f", Date().timeIntervalSince(started)), privacy: .public)s
             """)
-        } catch ProviderError.rateLimited(let retryAfter) {
+        } catch ProviderError.rateLimited(let retryAfter, let fallback) {
             guard isCurrent(id, generation) else { return }
             consecutiveFailures[id, default: 0] += 1
             // No Retry-After: wait one polling interval before any path
             // may try again.
             let wait = retryAfter ?? provider.refreshInterval
             coolDownUntil[id] = Date().addingTimeInterval(wait)
-            await publishDegraded(id, status: .rateLimited, generation: generation)
+            await publishDegraded(
+                id,
+                status: .rateLimited,
+                generation: generation,
+                fallback: fallback?.providerID == id ? fallback : nil
+            )
             Diag.refresh.error("""
             fetch id=\(id, privacy: .public) rateLimited \
             retryAfter=\(retryAfter.map { String(format: "%.0f", $0) } ?? "none", privacy: .public) \
@@ -476,14 +481,25 @@ actor RefreshEngine {
     }
 
     /// Republish last-known-good metrics under a degraded status; fetchedAt
-    /// stays at the old value so the UI's staleness note is truthful.
-    private func publishDegraded(_ id: String, status: ProviderStatus, generation: Int) async {
+    /// stays at its source value so the UI's staleness note is truthful.
+    private func publishDegraded(
+        _ id: String,
+        status: ProviderStatus,
+        generation: Int,
+        fallback: ProviderSnapshot? = nil
+    ) async {
         let previous = lastGood[id]
+        let source: ProviderSnapshot?
+        if let previous, let fallback {
+            source = previous.fetchedAt >= fallback.fetchedAt ? previous : fallback
+        } else {
+            source = previous ?? fallback
+        }
         let snapshot = ProviderSnapshot(
             providerID: id,
-            fetchedAt: previous?.fetchedAt ?? .distantPast,
+            fetchedAt: source?.fetchedAt ?? .distantPast,
             status: status,
-            metrics: previous?.metrics ?? []
+            metrics: source?.metrics ?? []
         )
         // The destination unwraps only after its actor hop, where the
         // lifecycle gate is checked.

@@ -12,8 +12,8 @@ import Foundation
 /// coding sessions, not an error.
 ///
 /// Known limitation: nothing enforces that omp is signed into the same
-/// account as Claude Code. If it isn't, a fallback fetch reports the omp
-/// account's usage under this gauge.
+/// account as Claude Code. If it isn't, a 429 cache fallback reports the
+/// omp account's usage under this gauge.
 struct ClaudeSubscriptionProvider: UsageProvider {
     let id = "claude-subscription"
     let descriptor = ProviderDescriptor(displayName: "Claude", systemImage: "asterisk.circle", menuBarGlyph: "C")
@@ -45,22 +45,25 @@ struct ClaudeSubscriptionProvider: UsageProvider {
             throw ProviderError.authRequired(hint: resolution.anyExpired ? Self.refreshHint : Self.signInHint)
         }
 
+        return try await Self.fetchSnapshot(tokens: resolution.tokens)
+    }
+
+    /// Fetches each credential live. The cache is intentionally consulted only
+    /// after Anthropic throttles this endpoint, never as a successful refresh.
+    static func fetchSnapshot(
+        tokens: [String],
+        session: URLSession = HTTPSession.shared,
+        cacheSnapshot: @Sendable (String) -> ProviderSnapshot? = { OmpUsageCache.snapshot(accessToken: $0) }
+    ) async throws -> ProviderSnapshot {
         // A 401/403 with one candidate advances to the next (expiry-checked
         // tokens can still be revoked). At most two requests per poll, and
         // only on that path — the cadence stays polite.
-        for token in resolution.tokens {
-            // omp keys the normalized report by its OAuth identity, not a
-            // token hash. The reader independently verifies that this exact
-            // candidate belongs to that identity before serving it.
-            if let cached = OmpUsageCache.snapshot(accessToken: token) {
-                return cached
-            }
-
+        for token in tokens {
             var request = URLRequest(url: Self.usageURL)
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
 
-            let (data, response) = try await HTTPSession.shared.data(for: request)
+            let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse else {
                 throw URLError(.badServerResponse)
             }
@@ -68,7 +71,7 @@ struct ClaudeSubscriptionProvider: UsageProvider {
             case 200:
                 let usage = try Self.makeDecoder().decode(OAuthUsage.self, from: data)
                 return ProviderSnapshot(
-                    providerID: id,
+                    providerID: "claude-subscription",
                     fetchedAt: Date(),
                     status: .ok,
                     metrics: Self.metrics(from: usage)
@@ -81,7 +84,8 @@ struct ClaudeSubscriptionProvider: UsageProvider {
                 // it from the same machine. Another candidate would hit the
                 // same limit, so stop here and let the engine cool down.
                 throw ProviderError.rateLimited(
-                    retryAfter: RetryAfter.seconds(from: http.value(forHTTPHeaderField: "Retry-After"))
+                    retryAfter: RetryAfter.seconds(from: http.value(forHTTPHeaderField: "Retry-After")),
+                    fallback: cacheSnapshot(token)
                 )
             default:
                 throw URLError(.badServerResponse, userInfo: [

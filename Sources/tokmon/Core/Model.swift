@@ -78,8 +78,10 @@ struct ProviderDescriptor: Sendable, Equatable {
 
 enum ProviderError: Error {
     case authRequired(hint: String)
-    /// HTTP 429. `retryAfter` is the server's Retry-After, when it sent one.
-    case rateLimited(retryAfter: TimeInterval?)
+    /// HTTP 429. `retryAfter` is the server's Retry-After, when it sent one;
+    /// `fallback` is an optional fresh, provider-owned snapshot to display
+    /// degraded without treating it as a successful refresh.
+    case rateLimited(retryAfter: TimeInterval?, fallback: ProviderSnapshot? = nil)
 }
 
 protocol UsageProvider: Sendable {

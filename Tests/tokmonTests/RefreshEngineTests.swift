@@ -30,13 +30,14 @@ final class RefreshEngineTests: XCTestCase {
 
     private func makeEngine(
         providers: [any UsageProvider],
+        initial: [String: ProviderSnapshot] = [:],
         fetchDeadline: TimeInterval,
         collector: Collector
     ) -> RefreshEngine {
         let engine = RefreshEngine(
             providers: providers,
             cache: SnapshotCache(directory: directory),
-            initial: [:],
+            initial: initial,
             fetchDeadline: fetchDeadline,
             publish: { publication in await collector.append(publication) }
         )
@@ -187,6 +188,92 @@ final class RefreshEngineTests: XCTestCase {
         let attemptsAfterWindow = await provider.attempts
         XCTAssertEqual(attemptsAfterWindow, 2, "the cool-down must lift once Retry-After has passed")
     }
+
+    func testRateLimitedFallbackRetainsOriginalSourceTimestamp() async throws {
+        let cachedAt = Date(timeIntervalSince1970: 1_000)
+        let fallback = testSnapshot(id: "limited", fetchedAt: cachedAt, used: 40)
+        let provider = RateLimitedProvider(retryAfter: 1, fallback: fallback)
+        let collector = Collector()
+        let engine = makeEngine(providers: [provider], fetchDeadline: 1, collector: collector)
+
+        await engine.refreshAll(force: true)
+        let limited = try await collector.next()
+
+        XCTAssertEqual(limited.status, .rateLimited)
+        XCTAssertEqual(limited.fetchedAt, cachedAt)
+        XCTAssertEqual(limited.metrics, fallback.metrics)
+    }
+
+    func testRateLimitedWithoutFallbackRetainsLastGood() async throws {
+        let lastGood = testSnapshot(id: "limited", fetchedAt: Date(timeIntervalSince1970: 2_000), used: 60)
+        let provider = RateLimitedProvider(retryAfter: 1)
+        let collector = Collector()
+        let engine = makeEngine(
+            providers: [provider],
+            initial: ["limited": lastGood],
+            fetchDeadline: 1,
+            collector: collector
+        )
+
+        await engine.refreshAll(force: true)
+        let limited = try await collector.next()
+
+        XCTAssertEqual(limited.status, .rateLimited)
+        XCTAssertEqual(limited.fetchedAt, lastGood.fetchedAt)
+        XCTAssertEqual(limited.metrics, lastGood.metrics)
+    }
+
+    func testOlderRateLimitedFallbackDoesNotReplaceNewerLastGood() async throws {
+        let newer = testSnapshot(id: "limited", fetchedAt: Date(timeIntervalSince1970: 2_000), used: 70)
+        let older = testSnapshot(id: "limited", fetchedAt: Date(timeIntervalSince1970: 1_000), used: 40)
+        let provider = RateLimitedProvider(retryAfter: 1, fallback: older)
+        let collector = Collector()
+        let engine = makeEngine(
+            providers: [provider],
+            initial: ["limited": newer],
+            fetchDeadline: 1,
+            collector: collector
+        )
+
+        await engine.refreshAll(force: true)
+        let limited = try await collector.next()
+
+        XCTAssertEqual(limited.status, .rateLimited)
+        XCTAssertEqual(limited.fetchedAt, newer.fetchedAt)
+        XCTAssertEqual(limited.metrics, newer.metrics)
+    }
+
+    func testSuccessfulRefreshRecoversNormallyAfterRateLimitedFallback() async throws {
+        let cached = testSnapshot(id: "scripted", fetchedAt: Date(timeIntervalSince1970: 1_000), used: 40)
+        let live = testSnapshot(id: "scripted", fetchedAt: Date(timeIntervalSince1970: 2_000), used: 20)
+        let provider = ScriptedProvider(id: "scripted", outcomes: [
+            .rateLimited(retryAfter: 0, fallback: cached),
+            .success(live),
+        ])
+        let collector = Collector()
+        let engine = makeEngine(providers: [provider], fetchDeadline: 1, collector: collector)
+
+        await engine.refreshAll(force: true)
+        let limited = try await collector.next()
+        await engine.refreshAll(force: true)
+        let recovered = try await collector.next()
+
+        XCTAssertEqual(limited.status, .rateLimited)
+        XCTAssertEqual(limited.fetchedAt, cached.fetchedAt)
+        XCTAssertEqual(recovered, live)
+    }
+
+    private func testSnapshot(id: String, fetchedAt: Date, used: Double) -> ProviderSnapshot {
+        ProviderSnapshot(
+            providerID: id,
+            fetchedAt: fetchedAt,
+            status: .ok,
+            metrics: [UsageMetric(
+                id: "session", label: "Session", kind: .rateLimitWindow,
+                used: used, limit: 100, unit: .percent, window: nil
+            )]
+        )
+    }
 }
 
 private struct CollectorTimeout: LocalizedError {
@@ -265,15 +352,45 @@ private actor RateLimitedProvider: UsageProvider {
     nonisolated let descriptor = ProviderDescriptor(displayName: "limited", systemImage: "gauge", menuBarGlyph: "L")
     nonisolated let refreshInterval: TimeInterval = 300
     private let retryAfter: TimeInterval
+    private let fallback: ProviderSnapshot?
     private(set) var attempts = 0
 
-    init(retryAfter: TimeInterval) {
+    init(retryAfter: TimeInterval, fallback: ProviderSnapshot? = nil) {
         self.retryAfter = retryAfter
+        self.fallback = fallback
     }
 
     func fetchSnapshot() async throws -> ProviderSnapshot {
         attempts += 1
-        throw ProviderError.rateLimited(retryAfter: retryAfter)
+        throw ProviderError.rateLimited(retryAfter: retryAfter, fallback: fallback)
+    }
+}
+
+private actor ScriptedProvider: UsageProvider {
+    enum Outcome: Sendable {
+        case success(ProviderSnapshot)
+        case rateLimited(retryAfter: TimeInterval?, fallback: ProviderSnapshot?)
+    }
+
+    nonisolated let id: String
+    nonisolated let descriptor: ProviderDescriptor
+    nonisolated let refreshInterval: TimeInterval = 300
+    private var outcomes: [Outcome]
+
+    init(id: String, outcomes: [Outcome]) {
+        self.id = id
+        self.descriptor = ProviderDescriptor(displayName: id, systemImage: "gauge", menuBarGlyph: "S")
+        self.outcomes = outcomes
+    }
+
+    func fetchSnapshot() throws -> ProviderSnapshot {
+        let outcome = outcomes.removeFirst()
+        switch outcome {
+        case .success(let snapshot):
+            return snapshot
+        case .rateLimited(let retryAfter, let fallback):
+            throw ProviderError.rateLimited(retryAfter: retryAfter, fallback: fallback)
+        }
     }
 }
 
