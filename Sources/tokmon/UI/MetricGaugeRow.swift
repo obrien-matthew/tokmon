@@ -7,6 +7,16 @@ struct MetricGaugeRow: View {
     let dimmed: Bool
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            gauge
+                .opacity(dimmed || metric.asOf != nil ? 0.5 : 1)
+            if let asOf = metric.asOf {
+                AgeText(date: asOf)
+            }
+        }
+    }
+
+    private var gauge: some View {
         VStack(spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(metric.label)
@@ -31,7 +41,6 @@ struct MetricGaugeRow: View {
                 .frame(height: 5)
             }
         }
-        .opacity(dimmed ? 0.5 : 1)
     }
 
     static func escalationColor(for fraction: Double) -> Color {
@@ -115,5 +124,16 @@ struct CountdownText: View {
         if days > 0 { return "\(days)d \(hours)h" }
         if hours > 0 { return "\(hours)h \(mins)m" }
         return "\(mins)m"
+    }
+}
+
+/// Live-updating age of a reading.
+struct AgeText: View {
+    let date: Date
+
+    var body: some View {
+        (Text("as of ") + Text(date, style: .relative) + Text(" ago"))
+            .font(.caption2)
+            .foregroundStyle(.tertiary)
     }
 }

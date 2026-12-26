@@ -40,6 +40,9 @@ struct UsageMetric: Codable, Sendable, Equatable, Identifiable {
     var limit: Double?
     var unit: MetricUnit
     var window: MetricWindow?
+    /// When this value was read, if older than its snapshot's `fetchedAt`.
+    /// Set on rows a partial update could not refresh.
+    var asOf: Date? = nil
 
     var fraction: Double? {
         guard let limit, limit > 0 else { return nil }
@@ -50,8 +53,8 @@ struct UsageMetric: Codable, Sendable, Equatable, Identifiable {
 enum ProviderStatus: Codable, Sendable, Equatable {
     case ok
     case authRequired(hint: String)
-    /// The upstream answered 429; cached metrics are shown until the
-    /// cool-down ends and the polling loop retries on its own.
+    /// The upstream answered 429 and the cached metrics are older than one
+    /// polling interval; the loop retries on its own.
     case rateLimited
     case error(message: String)
 
@@ -66,6 +69,26 @@ struct ProviderSnapshot: Codable, Sendable, Equatable {
     var fetchedAt: Date
     var status: ProviderStatus
     var metrics: [UsageMetric]
+
+    /// Applies a newer report that may cover only some metrics. Rows it
+    /// omits keep their value and are stamped with the time they were read.
+    func updated(with newer: ProviderSnapshot) -> ProviderSnapshot {
+        var incoming = newer.metrics
+        let merged = metrics.map { metric in
+            if let index = incoming.firstIndex(where: { $0.id == metric.id }) {
+                return incoming.remove(at: index)
+            }
+            var kept = metric
+            kept.asOf = metric.asOf ?? fetchedAt
+            return kept
+        }
+        return ProviderSnapshot(
+            providerID: providerID,
+            fetchedAt: newer.fetchedAt,
+            status: newer.status,
+            metrics: merged + incoming
+        )
+    }
 }
 
 struct ProviderDescriptor: Sendable, Equatable {
@@ -77,11 +100,14 @@ struct ProviderDescriptor: Sendable, Equatable {
 }
 
 enum ProviderError: Error {
+    /// Reads a provider-owned report from this machine, never the network.
+    typealias LocalReport = @Sendable () async -> ProviderSnapshot?
+
     case authRequired(hint: String)
-    /// HTTP 429. `retryAfter` is the server's Retry-After, when it sent one;
-    /// `fallback` is an optional fresh, provider-owned snapshot to display
-    /// degraded without treating it as a successful refresh.
-    case rateLimited(retryAfter: TimeInterval?, fallback: ProviderSnapshot? = nil)
+    /// HTTP 429. `retryAfter` is the server's Retry-After, when it sent one.
+    /// `fallback` is re-read for as long as the provider stays throttled; it
+    /// may cover only some metrics and never counts as a successful refresh.
+    case rateLimited(retryAfter: TimeInterval?, fallback: LocalReport? = nil)
 }
 
 protocol UsageProvider: Sendable {

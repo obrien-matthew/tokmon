@@ -4,12 +4,18 @@ import SQLite3
 /// Read-only reader for omp's short-lived Anthropic usage-report cache.
 ///
 /// Cache entries are only reused for the exact OAuth access token that owns
-/// them. Any schema, identity, or freshness ambiguity deliberately falls back
-/// to the live Claude usage request.
+/// them. Any schema, identity, or freshness ambiguity yields nothing.
+///
+/// Between full fetches omp folds the rate-limit headers of ordinary Claude
+/// responses into the cached report. That bumps the report's timestamp but
+/// refreshes only the rows the headers carry, so those reports contribute
+/// the session and weekly windows and nothing else.
 enum OmpUsageCache {
     private static let provider = "anthropic"
     private static let usageEndpoint = "https://api.anthropic.com/api/oauth/usage"
     private static let cachePrefix = "usage_cache:report:3:anthropic:"
+    private static let headerSource = "ratelimit-headers"
+    private static let headerLimitIDs: Set<String> = ["anthropic:5h", "anthropic:7d"]
     private static let maximumAge: TimeInterval = 300
 
     static func snapshot(
@@ -171,26 +177,40 @@ enum OmpUsageCache {
         let sqliteExpiry = sqlite3_column_int64(statement, 1)
         guard sqliteExpiry > nowSeconds,
               let wrapper = try? JSONDecoder().decode(CacheWrapper.self, from: Data(String(cString: valueText).utf8)),
-              let expiresAt = wrapper.expiresAt, expiresAt.isFinite, expiresAt > nowMilliseconds,
               let report = wrapper.value,
               report.provider == provider,
-              let fetchedAt = report.fetchedAt, fetchedAt.isFinite, fetchedAt > 0,
-              fetchedAt <= nowMilliseconds,
-              nowMilliseconds - fetchedAt <= maximumAge * 1_000,
-              metadataMatches(report.metadata, identity: identity),
-              let limits = report.limits
+              let metadata = report.metadata,
+              metadataMatches(metadata, identity: identity),
+              let updatedAt = metadata.headersUpdatedAt ?? report.fetchedAt,
+              updatedAt.isFinite, updatedAt > 0,
+              updatedAt <= nowMilliseconds,
+              nowMilliseconds - updatedAt <= maximumAge * 1_000,
+              var limits = report.limits
         else { return nil }
+
+        if metadata.source == headerSource || metadata.headersUpdatedAt != nil {
+            // The wrapper expiry belongs to the last full fetch and is
+            // normally past by now; the age check above bounds these rows.
+            // A window that reset before the update was not in the headers.
+            limits = limits.filter { limit in
+                guard let id = limit.id, headerLimitIDs.contains(id) else { return false }
+                return limit.window?.resetsAt.map { $0 > updatedAt } ?? true
+            }
+            guard limits.count == headerLimitIDs.count else { return nil }
+        } else {
+            guard let expiresAt = wrapper.expiresAt, expiresAt.isFinite, expiresAt > nowMilliseconds
+            else { return nil }
+        }
 
         let mappedMetrics = limits.map(metric(from:))
         guard !mappedMetrics.isEmpty, mappedMetrics.allSatisfy({ $0 != nil }) else { return nil }
-        return CachedReport(fetchedAt: fetchedAt, metrics: mappedMetrics.compactMap { $0 })
+        return CachedReport(fetchedAt: updatedAt, metrics: mappedMetrics.compactMap { $0 })
     }
 
-    private static func metadataMatches(_ metadata: Metadata?, identity: CredentialIdentity) -> Bool {
-        guard let metadata,
-              metadata.endpoint == usageEndpoint,
-              metadata.source != "ratelimit-headers",
-              metadata.headersUpdatedAt == nil
+    private static func metadataMatches(_ metadata: Metadata, identity: CredentialIdentity) -> Bool {
+        // A report built from headers alone never names an endpoint.
+        guard metadata.endpoint == usageEndpoint
+                || (metadata.endpoint == nil && metadata.source == headerSource)
         else { return false }
         if let accountID = identity.accountID,
            let reported = stable(metadata.accountId),

@@ -78,15 +78,16 @@ final class AppState: ObservableObject {
             let session = rateMetrics.first {
                 $0.window?.duration == 18_000 || $0.id == "session"
             }
-            guard let fraction = selected?.fraction
-                    ?? session?.fraction
-                    ?? rateMetrics.compactMap(\.fraction).max()
+            guard let headline = selected
+                    ?? (session?.fraction == nil ? nil : session)
+                    ?? rateMetrics.max(by: { ($0.fraction ?? -1) < ($1.fraction ?? -1) }),
+                  let fraction = headline.fraction
             else { continue }
             rows.append(MenuBarRow(
                 id: info.id,
                 glyph: info.descriptor.menuBarGlyph,
                 fraction: fraction,
-                degraded: !snapshot.status.isOK
+                degraded: !snapshot.status.isOK || headline.asOf != nil
             ))
         }
         return Array(rows.prefix(2))

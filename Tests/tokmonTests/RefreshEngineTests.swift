@@ -166,7 +166,8 @@ final class RefreshEngineTests: XCTestCase {
     /// a 429, each answered 429 again. Inside the cool-down no path may
     /// reach the provider; once it lapses, the next refresh must.
     func testRateLimitCoolDownBlocksEveryPathUntilItLapses() async throws {
-        let provider = RateLimitedProvider(retryAfter: 1)
+        // Anthropic's usual 429 says "retry now"; one interval must pass.
+        let provider = RateLimitedProvider(retryAfter: 0, refreshInterval: 1)
         let collector = Collector()
         let engine = makeEngine(providers: [provider], fetchDeadline: 1, collector: collector)
 
@@ -184,15 +185,20 @@ final class RefreshEngineTests: XCTestCase {
 
         try await Task.sleep(for: .seconds(0.9))
         await engine.refreshAll(force: true)
-        _ = try await collector.next()
+        // The repeat 429 changes nothing on screen, so nothing is published
+        // to await; watch the provider instead.
+        let giveUp = Date(timeIntervalSinceNow: 5)
+        while await provider.attempts < 2, Date() < giveUp {
+            try await Task.sleep(for: .seconds(0.01))
+        }
         let attemptsAfterWindow = await provider.attempts
-        XCTAssertEqual(attemptsAfterWindow, 2, "the cool-down must lift once Retry-After has passed")
+        XCTAssertEqual(attemptsAfterWindow, 2, "the cool-down must lift after one polling interval")
     }
 
     func testRateLimitedFallbackRetainsOriginalSourceTimestamp() async throws {
         let cachedAt = Date(timeIntervalSince1970: 1_000)
         let fallback = testSnapshot(id: "limited", fetchedAt: cachedAt, used: 40)
-        let provider = RateLimitedProvider(retryAfter: 1, fallback: fallback)
+        let provider = RateLimitedProvider(retryAfter: 1, fallback: { fallback })
         let collector = Collector()
         let engine = makeEngine(providers: [provider], fetchDeadline: 1, collector: collector)
 
@@ -226,7 +232,7 @@ final class RefreshEngineTests: XCTestCase {
     func testOlderRateLimitedFallbackDoesNotReplaceNewerLastGood() async throws {
         let newer = testSnapshot(id: "limited", fetchedAt: Date(timeIntervalSince1970: 2_000), used: 70)
         let older = testSnapshot(id: "limited", fetchedAt: Date(timeIntervalSince1970: 1_000), used: 40)
-        let provider = RateLimitedProvider(retryAfter: 1, fallback: older)
+        let provider = RateLimitedProvider(retryAfter: 1, fallback: { older })
         let collector = Collector()
         let engine = makeEngine(
             providers: [provider],
@@ -246,8 +252,8 @@ final class RefreshEngineTests: XCTestCase {
     func testSuccessfulRefreshRecoversNormallyAfterRateLimitedFallback() async throws {
         let cached = testSnapshot(id: "scripted", fetchedAt: Date(timeIntervalSince1970: 1_000), used: 40)
         let live = testSnapshot(id: "scripted", fetchedAt: Date(timeIntervalSince1970: 2_000), used: 20)
-        let provider = ScriptedProvider(id: "scripted", outcomes: [
-            .rateLimited(retryAfter: 0, fallback: cached),
+        let provider = ScriptedProvider(id: "scripted", refreshInterval: 0.2, outcomes: [
+            .rateLimited(retryAfter: 0, fallback: { cached }),
             .success(live),
         ])
         let collector = Collector()
@@ -255,12 +261,78 @@ final class RefreshEngineTests: XCTestCase {
 
         await engine.refreshAll(force: true)
         let limited = try await collector.next()
+        try await Task.sleep(for: .seconds(0.3))
         await engine.refreshAll(force: true)
         let recovered = try await collector.next()
 
         XCTAssertEqual(limited.status, .rateLimited)
         XCTAssertEqual(limited.fetchedAt, cached.fetchedAt)
         XCTAssertEqual(recovered, live)
+    }
+
+    func testFreshPartialFallbackShowsAsCurrentAndStampsTheRowsItOmits() async throws {
+        let liveAt = Date(timeIntervalSinceNow: -2_400)
+        var live = testSnapshot(id: "limited", fetchedAt: liveAt, used: 26)
+        live.metrics.append(UsageMetric(
+            id: "extra-credits", label: "Extra credits", kind: .spend,
+            used: 3, limit: 50, unit: .usd, window: nil
+        ))
+        let reportedAt = Date(timeIntervalSinceNow: -10)
+        let report = testSnapshot(id: "limited", fetchedAt: reportedAt, used: 60)
+        let provider = RateLimitedProvider(retryAfter: 0, fallback: { report })
+        let collector = Collector()
+        let engine = makeEngine(
+            providers: [provider],
+            initial: ["limited": live],
+            fetchDeadline: 1,
+            collector: collector
+        )
+
+        await engine.refreshAll(force: true)
+        let shown = try await collector.next()
+
+        XCTAssertEqual(shown.status, .ok)
+        XCTAssertEqual(shown.fetchedAt, reportedAt)
+        XCTAssertEqual(shown.metrics.map(\.id), ["session", "extra-credits"])
+        XCTAssertEqual(shown.metrics.map(\.used), [60, 3])
+        XCTAssertEqual(shown.metrics.map(\.asOf), [nil, liveAt])
+    }
+
+    func testMenuOpenDuringCoolDownRereadsTheLocalReportWithoutARequest() async throws {
+        let reports = ReportSequence(used: [40, 45])
+        let provider = RateLimitedProvider(retryAfter: 0, fallback: { await reports.next() })
+        let collector = Collector()
+        let engine = makeEngine(providers: [provider], fetchDeadline: 1, collector: collector)
+
+        await engine.refreshAll(force: true)
+        let first = try await collector.next()
+        await engine.menuOpened()
+        let second = try await collector.next()
+
+        XCTAssertEqual([first, second].map { $0.metrics.first?.used }, [40, 45])
+        let attempts = await provider.attempts
+        XCTAssertEqual(attempts, 1)
+    }
+
+    /// The gauges must keep moving through a long backoff, and must stop
+    /// claiming to be current once omp goes quiet — all without a request.
+    func testPollingLoopRereadsTheLocalReportUntilItGoesStale() async throws {
+        let reports = ReportSequence(used: [40, 45])
+        let provider = RateLimitedProvider(
+            retryAfter: 60, refreshInterval: 0.5, fallback: { await reports.next() }
+        )
+        let collector = Collector()
+        let engine = makeEngine(providers: [provider], fetchDeadline: 1, collector: collector)
+
+        await engine.start()
+        let first = try await collector.next()
+        let second = try await collector.next()
+        let stale = try await collector.next()
+
+        XCTAssertEqual([first, second, stale].map { $0.metrics.first?.used }, [40, 45, 45])
+        XCTAssertEqual([first, second, stale].map(\.status), [.ok, .ok, .rateLimited])
+        let attempts = await provider.attempts
+        XCTAssertEqual(attempts, 1)
     }
 
     private func testSnapshot(id: String, fetchedAt: Date, used: Double) -> ProviderSnapshot {
@@ -347,16 +419,43 @@ private actor AsyncGate {
     }
 }
 
+/// Hands out one just-updated report per value, then nothing: omp going quiet.
+private actor ReportSequence {
+    private var used: [Double]
+
+    init(used: [Double]) {
+        self.used = used
+    }
+
+    func next() -> ProviderSnapshot? {
+        guard !used.isEmpty else { return nil }
+        return ProviderSnapshot(
+            providerID: "limited",
+            fetchedAt: Date(),
+            status: .ok,
+            metrics: [UsageMetric(
+                id: "session", label: "Session", kind: .rateLimitWindow,
+                used: used.removeFirst(), limit: 100, unit: .percent, window: nil
+            )]
+        )
+    }
+}
+
 private actor RateLimitedProvider: UsageProvider {
     nonisolated let id = "limited"
     nonisolated let descriptor = ProviderDescriptor(displayName: "limited", systemImage: "gauge", menuBarGlyph: "L")
-    nonisolated let refreshInterval: TimeInterval = 300
+    nonisolated let refreshInterval: TimeInterval
     private let retryAfter: TimeInterval
-    private let fallback: ProviderSnapshot?
+    private let fallback: ProviderError.LocalReport?
     private(set) var attempts = 0
 
-    init(retryAfter: TimeInterval, fallback: ProviderSnapshot? = nil) {
+    init(
+        retryAfter: TimeInterval,
+        refreshInterval: TimeInterval = 300,
+        fallback: ProviderError.LocalReport? = nil
+    ) {
         self.retryAfter = retryAfter
+        self.refreshInterval = refreshInterval
         self.fallback = fallback
     }
 
@@ -369,15 +468,16 @@ private actor RateLimitedProvider: UsageProvider {
 private actor ScriptedProvider: UsageProvider {
     enum Outcome: Sendable {
         case success(ProviderSnapshot)
-        case rateLimited(retryAfter: TimeInterval?, fallback: ProviderSnapshot?)
+        case rateLimited(retryAfter: TimeInterval?, fallback: ProviderError.LocalReport?)
     }
 
     nonisolated let id: String
     nonisolated let descriptor: ProviderDescriptor
-    nonisolated let refreshInterval: TimeInterval = 300
+    nonisolated let refreshInterval: TimeInterval
     private var outcomes: [Outcome]
 
-    init(id: String, outcomes: [Outcome]) {
+    init(id: String, refreshInterval: TimeInterval, outcomes: [Outcome]) {
+        self.refreshInterval = refreshInterval
         self.id = id
         self.descriptor = ProviderDescriptor(displayName: id, systemImage: "gauge", menuBarGlyph: "S")
         self.outcomes = outcomes

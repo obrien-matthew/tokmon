@@ -68,15 +68,14 @@ final class ClaudeSubscriptionProviderTests: XCTestCase {
             XCTFail("Expected rate limit")
         } catch ProviderError.rateLimited(let retryAfter, let fallback) {
             XCTAssertNil(retryAfter)
-            let cacheCalls = await cache.calls
-            XCTAssertEqual(cacheCalls, 1)
-            XCTAssertEqual(fallback, cached)
+            let report = await fallback?()
+            XCTAssertEqual(report, cached)
         } catch {
             XCTFail("Unexpected error: \(error)")
         }
     }
 
-    func test429WithInvalidOmpCacheHasNoFallback() async {
+    func test429FallbackIsReadAgainOnEveryCall() async {
         let cache = CacheProbe(snapshot: nil)
 
         do {
@@ -87,9 +86,11 @@ final class ClaudeSubscriptionProviderTests: XCTestCase {
             )
             XCTFail("Expected rate limit")
         } catch ProviderError.rateLimited(_, let fallback) {
+            let first = await fallback?()
+            _ = await fallback?()
+            XCTAssertNil(first)
             let cacheCalls = await cache.calls
-            XCTAssertEqual(cacheCalls, 1)
-            XCTAssertNil(fallback)
+            XCTAssertEqual(cacheCalls, 2)
         } catch {
             XCTFail("Unexpected error: \(error)")
         }

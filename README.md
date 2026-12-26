@@ -24,19 +24,19 @@ the menu shows full per-provider gauges with reset countdowns.
   (`~/.omp/agent/agent.db`) when the Keychain token has expired unused
   (both read-only; tokmon never refreshes or writes tokens). tokmon polls
   Anthropic's `/usage` endpoint every 5 minutes for the full live response,
-  including Extra credits. It consults a fresh normalized omp usage report
-  only after Anthropic returns HTTP 429, and only when its cached OAuth
-  identity belongs to the exact candidate token. Cache reports must be at
-  most five minutes old and come from the canonical usage endpoint; stale or
-  header-derived reports are unavailable and tokmon retains its last
-  successful gauges instead. omp's normalized report can omit Extra credits
-  even when Anthropic's raw response includes them, so a 429 fallback can
-  omit that row until a later live fetch succeeds. Anthropic rate-limits that
-  endpoint per source IP, a budget shared with omp and Claude Code statusline
-  tools on the same machine; on HTTP 429 tokmon shows "Rate limited" with
-  the newest available cached gauges and makes no request until `Retry-After`
-  (or one polling interval) has passed, including menu opens and the refresh
-  button.
+  including Extra credits. Anthropic rate-limits that endpoint on a budget
+  shared with omp and Claude Code statusline tools on the same machine, so
+  HTTP 429s are routine. After one, tokmon makes no request until
+  `Retry-After` or five minutes has passed, whichever is longer, including
+  menu opens and the refresh button. Meanwhile it re-reads omp's local usage
+  report, at least every five minutes, whenever you open the menu, and when
+  you click refresh. The report must be at most five minutes old and belong
+  to the exact token that was throttled. omp keeps its session and weekly
+  figures current from ordinary Claude responses, so those stay live while
+  you work in omp; model-scoped limits and Extra credits keep their last
+  value, dimmed and marked with its age, until omp or tokmon next completes a
+  full fetch. "Rate limited" appears only once the session and weekly figures
+  are more than five minutes old.
 - **Codex** — session/weekly rate limits and remaining credit balance,
   live from the same ChatGPT usage endpoint Codex's `/status` uses
   (read-only reuse of the CLI's OAuth token, with the same oh-my-pi
@@ -120,15 +120,15 @@ Sources/tokmon/
 ├── Core/
 │   ├── Model.swift        UsageMetric / ProviderSnapshot / UsageProvider
 │   ├── RefreshEngine.swift  actor: per-provider polling loops, exponential
-│   │                        backoff, 429 cool-down, in-flight dedup, wake +
-│   │                        network-restore refresh, refresh-on-menu-open
-│   │                        (debounced)
+│   │                        backoff, 429 cool-down with local re-reads,
+│   │                        in-flight dedup, wake + network-restore refresh,
+│   │                        refresh-on-menu-open (debounced)
 │   ├── SnapshotCache.swift  last-known-good persisted; failures republish
 │   │                        cached metrics under a degraded status so the
 │   │                        widget never goes blank
 │   ├── SettingsStore.swift  explicit JSON (no UserDefaults — bundle-ID-less)
 │   ├── OmpCredentialStore.swift  read-only oh-my-pi token fallback (SQLite)
-│   ├── OmpUsageCache.swift      read-only fresh normalized omp usage cache
+│   ├── OmpUsageCache.swift      read-only omp usage report for 429 fallback
 │   ├── ProviderRegistry.swift
 │   └── AppState.swift     MainActor store + menu bar headline selection
 ├── UI/                    MetricGaugeRow is the single universal component

@@ -48,12 +48,12 @@ struct ClaudeSubscriptionProvider: UsageProvider {
         return try await Self.fetchSnapshot(tokens: resolution.tokens)
     }
 
-    /// Fetches each credential live. The cache is intentionally consulted only
-    /// after Anthropic throttles this endpoint, never as a successful refresh.
+    /// Fetches each credential live. omp's cache is consulted only after
+    /// Anthropic throttles this endpoint, never as a successful refresh.
     static func fetchSnapshot(
         tokens: [String],
         session: URLSession = HTTPSession.shared,
-        cacheSnapshot: @Sendable (String) -> ProviderSnapshot? = { OmpUsageCache.snapshot(accessToken: $0) }
+        cacheSnapshot: @escaping @Sendable (String) -> ProviderSnapshot? = { OmpUsageCache.snapshot(accessToken: $0) }
     ) async throws -> ProviderSnapshot {
         // A 401/403 with one candidate advances to the next (expiry-checked
         // tokens can still be revoked). At most two requests per poll, and
@@ -85,7 +85,7 @@ struct ClaudeSubscriptionProvider: UsageProvider {
                 // same limit, so stop here and let the engine cool down.
                 throw ProviderError.rateLimited(
                     retryAfter: RetryAfter.seconds(from: http.value(forHTTPHeaderField: "Retry-After")),
-                    fallback: cacheSnapshot(token)
+                    fallback: { cacheSnapshot(token) }
                 )
             default:
                 throw URLError(.badServerResponse, userInfo: [
@@ -224,7 +224,7 @@ struct ClaudeSubscriptionProvider: UsageProvider {
             }
             if let weekly = usage.sevenDay, let utilization = weekly.utilization {
                 metrics.append(UsageMetric(
-                    id: "weekly", label: "Weekly", kind: .rateLimitWindow,
+                    id: "weekly_all", label: "Weekly", kind: .rateLimitWindow,
                     used: utilization, limit: 100, unit: .percent,
                     window: MetricWindow(duration: 604_800, resetsAt: weekly.resetsAt)
                 ))

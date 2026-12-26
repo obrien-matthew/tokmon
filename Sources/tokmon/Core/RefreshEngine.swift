@@ -55,9 +55,12 @@ actor RefreshEngine {
     /// lifecycle state after the asynchronous actor hop.
     private let publish: @Sendable (RefreshPublication) async -> Void
 
-    /// Last successful snapshot per provider; failures republish these
-    /// metrics under a degraded status so the UI never goes blank.
+    /// Newest known metrics per provider; failures republish these under a
+    /// degraded status so the UI never goes blank.
     private var lastGood: [String: ProviderSnapshot]
+    /// Last snapshot handed to `publish`, so re-reading an unchanged local
+    /// report while throttled doesn't redraw the UI.
+    private var published: [String: ProviderSnapshot] = [:]
     private var inFlight: [String: Task<Void, Never>] = [:]
     /// Bumped per started fetch so a completing task only clears its own
     /// `inFlight` entry. Without it, a cancelled straggler finishing after
@@ -83,12 +86,17 @@ actor RefreshEngine {
     private let publicationGate = PublicationGate()
     private var lastAttempt: [String: Date] = [:]
     private var consecutiveFailures: [String: Int] = [:]
-    /// Earliest time a provider may be fetched again after a 429. Every
-    /// path honors it — loop, menu open, manual refresh, wake, network
-    /// restore — because a request inside the window only deepens the
-    /// throttle. Unlike backoff, wake does not clear it: it is the
-    /// server's limit, not our guess about connectivity.
-    private var coolDownUntil: [String: Date] = [:]
+    /// A provider's latest 429, held until a fetch ends any other way.
+    private struct Throttle {
+        /// Earliest time the provider may be fetched again. Every path
+        /// honors it — loop, menu open, manual refresh, wake, network
+        /// restore — because a request inside the window only deepens the
+        /// throttle. Unlike backoff, wake does not clear it: it is the
+        /// server's limit, not our guess about connectivity.
+        let until: Date
+        let fallback: ProviderError.LocalReport?
+    }
+    private var throttles: [String: Throttle] = [:]
     private var loops: [Task<Void, Never>] = []
     private var wakeObserver: NSObjectProtocol?
     private var pathMonitor: NWPathMonitor?
@@ -179,11 +187,38 @@ actor RefreshEngine {
             var delay = failures == 0
                 ? provider.refreshInterval
                 : min(provider.refreshInterval * pow(2, Double(failures)), Self.maxBackoff)
-            if let until = coolDownUntil[provider.id] {
+            if let until = throttles[provider.id]?.until {
                 delay = max(delay, until.timeIntervalSinceNow)
             }
-            try? await Task.sleep(for: .seconds(delay))
+            await waitForNextPoll(of: provider, delay: delay)
         }
+    }
+
+    /// Sleeps out the polling delay. While throttled, wakes to re-read the
+    /// provider's local report — each interval, or as soon as the metrics on
+    /// screen stop being fresh, so "Rate limited" appears when it is true.
+    private func waitForNextPoll(of provider: any UsageProvider, delay: TimeInterval) async {
+        let id = provider.id
+        let deadline = Date().addingTimeInterval(delay)
+        while throttles[id] != nil {
+            let fresh = freshness(of: provider)
+            let nap = fresh > 0 ? min(fresh, provider.refreshInterval) : provider.refreshInterval
+            guard deadline.timeIntervalSinceNow > nap else { break }
+            try? await Task.sleep(for: .seconds(nap))
+            guard !Task.isCancelled else { return }
+            await publishThrottled(provider, generation: generation[id] ?? 0)
+        }
+        // If a menu open or manual refresh got through meanwhile, the old
+        // backoff is moot: resume the normal cadence.
+        let recovered = (consecutiveFailures[id] ?? 0) == 0
+        let remaining = deadline.timeIntervalSinceNow
+        try? await Task.sleep(for: .seconds(recovered ? min(remaining, provider.refreshInterval) : remaining))
+    }
+
+    /// Seconds until the newest known metrics are one polling interval old.
+    private func freshness(of provider: any UsageProvider) -> TimeInterval {
+        guard let fetchedAt = lastGood[provider.id]?.fetchedAt else { return 0 }
+        return provider.refreshInterval + fetchedAt.timeIntervalSinceNow
     }
 
     private func awaitRefresh(_ provider: any UsageProvider) async {
@@ -201,11 +236,13 @@ actor RefreshEngine {
     private func startRefresh(_ provider: any UsageProvider, force: Bool) {
         guard !stopped else { return }
         let id = provider.id
-        if let until = coolDownUntil[id], until > Date() {
+        if let until = throttles[id]?.until, until > Date() {
             Diag.refresh.log("""
             skip id=\(id, privacy: .public) reason=ratelimited \
             remaining=\(String(format: "%.0f", until.timeIntervalSinceNow), privacy: .public)s
             """)
+            let current = generation[id] ?? 0
+            Task { await self.publishThrottled(provider, generation: current) }
             return
         }
         var replacingOverdue = false
@@ -291,13 +328,10 @@ actor RefreshEngine {
                 return
             }
             consecutiveFailures[id] = 0
+            throttles[id] = nil
             lastGood[id] = snapshot
             cache.update(snapshot)
-            await publish(RefreshPublication(
-                snapshot: snapshot,
-                sequence: generation,
-                gate: publicationGate
-            ))
+            await send(snapshot, generation: generation)
             Diag.refresh.log("""
             fetch id=\(id, privacy: .public) ok \
             metrics=\(snapshot.metrics.count, privacy: .public) \
@@ -306,6 +340,7 @@ actor RefreshEngine {
         } catch ProviderError.authRequired(let hint) {
             guard isCurrent(id, generation) else { return }
             consecutiveFailures[id, default: 0] += 1
+            throttles[id] = nil
             await publishDegraded(id, status: .authRequired(hint: hint), generation: generation)
             Diag.refresh.error("""
             fetch id=\(id, privacy: .public) authRequired hint=\(hint, privacy: .public) \
@@ -315,16 +350,11 @@ actor RefreshEngine {
         } catch ProviderError.rateLimited(let retryAfter, let fallback) {
             guard isCurrent(id, generation) else { return }
             consecutiveFailures[id, default: 0] += 1
-            // No Retry-After: wait one polling interval before any path
-            // may try again.
-            let wait = retryAfter ?? provider.refreshInterval
-            coolDownUntil[id] = Date().addingTimeInterval(wait)
-            await publishDegraded(
-                id,
-                status: .rateLimited,
-                generation: generation,
-                fallback: fallback?.providerID == id ? fallback : nil
-            )
+            // Anthropic sends `Retry-After: 0` on most 429s and then keeps
+            // refusing, so never come back sooner than one polling interval.
+            let wait = max(retryAfter ?? 0, provider.refreshInterval)
+            throttles[id] = Throttle(until: Date().addingTimeInterval(wait), fallback: fallback)
+            await publishThrottled(provider, generation: generation)
             Diag.refresh.error("""
             fetch id=\(id, privacy: .public) rateLimited \
             retryAfter=\(retryAfter.map { String(format: "%.0f", $0) } ?? "none", privacy: .public) \
@@ -334,6 +364,7 @@ actor RefreshEngine {
         } catch {
             guard isCurrent(id, generation) else { return }
             consecutiveFailures[id, default: 0] += 1
+            throttles[id] = nil
             await publishDegraded(id, status: .error(message: error.localizedDescription), generation: generation)
             Diag.refresh.error("""
             fetch id=\(id, privacy: .public) error=\(error.localizedDescription, privacy: .public) \
@@ -480,27 +511,45 @@ actor RefreshEngine {
         }
     }
 
-    /// Republish last-known-good metrics under a degraded status; fetchedAt
-    /// stays at its source value so the UI's staleness note is truthful.
-    private func publishDegraded(
-        _ id: String,
-        status: ProviderStatus,
-        generation: Int,
-        fallback: ProviderSnapshot? = nil
-    ) async {
-        let previous = lastGood[id]
-        let source: ProviderSnapshot?
-        if let previous, let fallback {
-            source = previous.fetchedAt >= fallback.fetchedAt ? previous : fallback
-        } else {
-            source = previous ?? fallback
+    /// Folds in the provider's local report, if it has a newer one, and
+    /// publishes the result. Metrics under one polling interval old are as
+    /// current as a healthy provider's, so they are not shown as degraded.
+    private func publishThrottled(_ provider: any UsageProvider, generation: Int) async {
+        let id = provider.id
+        let report = await throttles[id]?.fallback?()
+        // Reading suspends; a fetch may have started or finished meanwhile.
+        guard isCurrent(id, generation), throttles[id] != nil else { return }
+        if let report, report.providerID == id {
+            let previous = lastGood[id]
+            if previous.map({ $0.fetchedAt < report.fetchedAt }) ?? true {
+                let merged = previous?.updated(with: report) ?? report
+                lastGood[id] = merged
+                cache.update(merged)
+            }
         }
-        let snapshot = ProviderSnapshot(
+        let snapshot = lastKnown(id, status: freshness(of: provider) > 0 ? .ok : .rateLimited)
+        guard snapshot != published[id] else { return }
+        await send(snapshot, generation: generation)
+    }
+
+    /// Republish last-known-good metrics under a degraded status.
+    private func publishDegraded(_ id: String, status: ProviderStatus, generation: Int) async {
+        await send(lastKnown(id, status: status), generation: generation)
+    }
+
+    /// `fetchedAt` stays at its source value so the UI's staleness note is
+    /// truthful.
+    private func lastKnown(_ id: String, status: ProviderStatus) -> ProviderSnapshot {
+        ProviderSnapshot(
             providerID: id,
-            fetchedAt: source?.fetchedAt ?? .distantPast,
+            fetchedAt: lastGood[id]?.fetchedAt ?? .distantPast,
             status: status,
-            metrics: source?.metrics ?? []
+            metrics: lastGood[id]?.metrics ?? []
         )
+    }
+
+    private func send(_ snapshot: ProviderSnapshot, generation: Int) async {
+        published[snapshot.providerID] = snapshot
         // The destination unwraps only after its actor hop, where the
         // lifecycle gate is checked.
         await publish(RefreshPublication(

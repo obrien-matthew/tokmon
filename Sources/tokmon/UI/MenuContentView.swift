@@ -77,9 +77,7 @@ struct ProviderSection: View {
         if let snapshot, snapshot.fetchedAt > .distantPast {
             // Live-updating relative timestamp; honest even when the last
             // fetch failed, because degraded snapshots keep the old date.
-            (Text("as of ") + Text(snapshot.fetchedAt, style: .relative) + Text(" ago"))
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
+            AgeText(date: snapshot.fetchedAt)
         }
     }
 

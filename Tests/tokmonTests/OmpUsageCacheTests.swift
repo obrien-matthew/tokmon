@@ -157,13 +157,66 @@ final class OmpUsageCacheTests: XCTestCase {
         XCTAssertNil(OmpUsageCache.snapshot(accessToken: "token-a", databaseURL: databaseURL, now: now))
     }
 
-    func testRejectsMalformedDisabledAndHeaderDerivedRowsWithoutWriting() throws {
-        try createDatabase(credentials: [("token-a", "org-a", true)], cache: [(key(), "not-json", Int64(now.timeIntervalSince1970 + 60))])
-        XCTAssertNil(OmpUsageCache.snapshot(accessToken: "token-a", databaseURL: databaseURL, now: now))
+    /// omp leaves the wrapper expired after a header update and carries
+    /// scoped and spend rows over from the last full fetch, however old.
+    func testHeaderUpdatedReportYieldsOnlySessionAndWeeklyDespiteExpiredWrapper() throws {
+        let nowMS = now.timeIntervalSince1970 * 1_000
+        let updated = report(
+            fetchedAt: nowMS - 1_000,
+            expiresAt: nowMS - 60_000,
+            metadata: headerMetadata(updatedAt: nowMS - 1_000),
+            limits: headerLimits(sessionResetsAt: nowMS + 3_600_000)
+        )
+        try createDatabase(cache: [(key(), updated, Int64(now.timeIntervalSince1970 + 60))])
 
-        try FileManager.default.removeItem(at: databaseURL)
-        let headers = #"{"accountId":"account-a","email":"user@example.com","orgId":"org-a","endpoint":"https://api.anthropic.com/api/oauth/usage","source":"ratelimit-headers","headersUpdatedAt":1786710000000}"#
-        try createDatabase(cache: [(key(), report(metadata: headers), Int64(now.timeIntervalSince1970 + 60))])
+        let snapshot = try XCTUnwrap(OmpUsageCache.snapshot(accessToken: "token-a", databaseURL: databaseURL, now: now))
+        XCTAssertEqual(snapshot.fetchedAt.timeIntervalSince1970, now.timeIntervalSince1970 - 1)
+        XCTAssertEqual(snapshot.metrics.map(\.id), ["session", "weekly_all"])
+        XCTAssertEqual(snapshot.metrics.map(\.used), [60, 19])
+    }
+
+    func testHeaderOnlyReportWithoutAnEndpointIsUsable() throws {
+        let nowMS = now.timeIntervalSince1970 * 1_000
+        let headerOnly = report(
+            expiresAt: nowMS - 1,
+            metadata: #"{"accountId":"account-a","email":"user@example.com","orgId":"org-a","source":"ratelimit-headers"}"#,
+            limits: headerLimits(sessionResetsAt: nowMS + 3_600_000)
+        )
+        try createDatabase(cache: [(key(), headerOnly, Int64(now.timeIntervalSince1970 + 60))])
+        XCTAssertNotNil(OmpUsageCache.snapshot(accessToken: "token-a", databaseURL: databaseURL, now: now))
+    }
+
+    func testRejectsHeaderUpdatedReportsThatAreStaleOrMissingACurrentWindow() throws {
+        let nowMS = now.timeIntervalSince1970 * 1_000
+        let current = headerLimits(sessionResetsAt: nowMS + 3_600_000)
+        let rejected = [
+            // Older than five minutes, even if the report claims otherwise.
+            report(metadata: headerMetadata(updatedAt: nowMS - 300_001), limits: current),
+            // Session row predates its own reset: the headers never touched it.
+            report(metadata: headerMetadata(updatedAt: nowMS - 1_000), limits: headerLimits(sessionResetsAt: nowMS - 2_000)),
+            // No weekly row.
+            report(metadata: headerMetadata(updatedAt: nowMS - 1_000)),
+        ]
+        for value in rejected {
+            try createDatabase(cache: [(key(), value, Int64(now.timeIntervalSince1970 + 60))])
+            XCTAssertNil(OmpUsageCache.snapshot(accessToken: "token-a", databaseURL: databaseURL, now: now))
+            try FileManager.default.removeItem(at: databaseURL)
+        }
+    }
+
+    private func headerMetadata(updatedAt: Double) -> String {
+        "{\"accountId\":\"account-a\",\"email\":\"user@example.com\",\"orgId\":\"org-a\",\"endpoint\":\"https://api.anthropic.com/api/oauth/usage\",\"headersUpdatedAt\":\(updatedAt)}"
+    }
+
+    private func headerLimits(sessionResetsAt: Double) -> String {
+        "[{\"id\":\"anthropic:5h\",\"amount\":{\"usedFraction\":0.6,\"unit\":\"percent\"},\"window\":{\"resetsAt\":\(sessionResetsAt)}},"
+            + #"{"id":"anthropic:7d","amount":{"usedFraction":0.19,"unit":"percent"},"window":{"resetsAt":1787318400000}},"#
+            + #"{"id":"anthropic:7d:fable","amount":{"usedFraction":0.32,"unit":"percent"}},"#
+            + #"{"id":"anthropic:extra","amount":{"used":5,"limit":20,"unit":"usd"}}]"#
+    }
+
+    func testRejectsMalformedAndDisabledRowsWithoutWriting() throws {
+        try createDatabase(credentials: [("token-a", "org-a", true)], cache: [(key(), "not-json", Int64(now.timeIntervalSince1970 + 60))])
         XCTAssertNil(OmpUsageCache.snapshot(accessToken: "token-a", databaseURL: databaseURL, now: now))
 
         let missing = databaseURL.deletingLastPathComponent().appendingPathComponent("missing.db")
